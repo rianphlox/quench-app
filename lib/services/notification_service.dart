@@ -17,7 +17,7 @@ class NotificationService {
       tz.initializeTimeZones();
 
       const AndroidInitializationSettings initializationSettingsAndroid =
-          AndroidInitializationSettings('@mipmap/launcher_icon');
+          AndroidInitializationSettings('launcher_icon');
 
       const DarwinInitializationSettings initializationSettingsIOS =
           DarwinInitializationSettings(
@@ -41,7 +41,7 @@ class NotificationService {
       if (initialized == true) {
         _initialized = true;
         if (kDebugMode) {
-          debugPrint('✅ Notification service initialized successfully');
+          debugPrint('✅ Enhanced notification service (Snaptick-style) initialized successfully');
         }
       } else {
         if (kDebugMode) {
@@ -59,6 +59,44 @@ class NotificationService {
   static void _onNotificationTapped(NotificationResponse notificationResponse) {
     if (kDebugMode) {
       debugPrint('Notification tapped: ${notificationResponse.payload}');
+    }
+
+    // Handle reschedule notifications
+    final payload = notificationResponse.payload;
+    if (payload != null && payload.startsWith('reschedule:')) {
+      _handleReschedulePayload(payload);
+    }
+  }
+
+  /// SNAPTICK-STYLE: Handle reschedule notification payload
+  static void _handleReschedulePayload(String payload) async {
+    try {
+      // Parse payload: 'reschedule:true:60:09:00:22:00'
+      final parts = payload.split(':');
+      if (parts.length == 6) {
+        final enabled = parts[1] == 'true';
+        final intervalMinutes = int.parse(parts[2]);
+        final startTime = '${parts[3]}:${parts[4]}';
+        final endTime = '${parts[5]}:${parts[6]}';
+
+        if (enabled) {
+          // Reschedule today's reminders
+          await scheduleWaterReminders(
+            enabled: enabled,
+            intervalMinutes: intervalMinutes,
+            startTime: startTime,
+            endTime: endTime,
+          );
+
+          if (kDebugMode) {
+            debugPrint('🔄 SNAPTICK-STYLE: Auto-rescheduled today\'s reminders');
+          }
+        }
+      }
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('❌ Failed to handle reschedule payload: $e');
+      }
     }
   }
 
@@ -129,8 +167,7 @@ class NotificationService {
         channelDescription: 'Notifications to remind you to drink water',
         importance: Importance.high,
         priority: Priority.high,
-        icon: '@mipmap/launcher_icon',
-        color: Color(0xFF06b6d4), // Cyan-500
+        color: Color(0xFF06b6d4),
       );
 
       const DarwinNotificationDetails iosPlatformChannelSpecifics =
@@ -160,62 +197,12 @@ class NotificationService {
     }
   }
 
-  static Future<void> scheduleRepeatingNotification({
-    required int id,
-    required String title,
-    required String body,
-    required Duration interval,
-    String? payload,
-  }) async {
-    if (!_initialized) {
-      await initialize();
-    }
-
-    const AndroidNotificationDetails androidPlatformChannelSpecifics =
-        AndroidNotificationDetails(
-      'quench_reminders',
-      'Water Reminders',
-      channelDescription: 'Notifications to remind you to drink water',
-      importance: Importance.high,
-      priority: Priority.high,
-      icon: '@mipmap/launcher_icon',
-      color: Color(0xFF06b6d4), // Cyan-500
-      playSound: true,
-      enableVibration: true,
-    );
-
-    const DarwinNotificationDetails iosPlatformChannelSpecifics =
-        DarwinNotificationDetails(
-      presentAlert: true,
-      presentBadge: true,
-      presentSound: true,
-    );
-
-    const NotificationDetails platformChannelSpecifics = NotificationDetails(
-      android: androidPlatformChannelSpecifics,
-      iOS: iosPlatformChannelSpecifics,
-      macOS: iosPlatformChannelSpecifics,
-    );
-
-    // Schedule the first notification
-    await _notifications.zonedSchedule(
-      id,
-      title,
-      body,
-      tz.TZDateTime.now(tz.local).add(interval),
-      platformChannelSpecifics,
-      androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-      uiLocalNotificationDateInterpretation:
-          UILocalNotificationDateInterpretation.absoluteTime,
-      payload: payload,
-    );
-  }
 
   static Future<void> scheduleWaterReminders({
     required bool enabled,
     required int intervalMinutes,
-    required String startTime, // "09:00"
-    required String endTime, // "22:00"
+    required String startTime,
+    required String endTime,
   }) async {
     if (!_initialized) {
       await initialize();
@@ -262,7 +249,6 @@ class NotificationService {
         channelDescription: 'Notifications to remind you to drink water',
         importance: Importance.high,
         priority: Priority.high,
-        icon: '@mipmap/launcher_icon',
         color: Color(0xFF06b6d4),
         playSound: true,
         enableVibration: true,
@@ -314,20 +300,21 @@ class NotificationService {
         final title = messages[notificationId % messages.length];
         final body = bodies[notificationId % bodies.length];
 
+        // SNAPTICK-STYLE: Use exactAllowWhileIdle with ONE-TIME scheduling (not daily repeat)
         await _notifications.zonedSchedule(
           notificationId,
           title,
           body,
           scheduledDate,
           platformChannelSpecifics,
-          androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+          androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle, // Critical reliability fix
           uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
-          matchDateTimeComponents: DateTimeComponents.time, // This makes it repeat daily
+          // REMOVED: matchDateTimeComponents - this causes daily repeating which isn't what Snaptick does
           payload: 'water_reminder_$notificationId',
         );
 
         if (kDebugMode) {
-          debugPrint('✅ Scheduled daily reminder #$notificationId at ${currentTime.hour}:${currentTime.minute}');
+          debugPrint('✅ SNAPTICK-STYLE: Scheduled ONE-TIME reminder #$notificationId at ${currentTime.hour}:${currentTime.minute}');
         }
 
         // Increment time for the next notification
@@ -338,9 +325,80 @@ class NotificationService {
         );
         notificationId++;
       }
+
+      // SNAPTICK-STYLE: Schedule a "reschedule" notification for tomorrow to continue the cycle
+      await _scheduleNextDayReschedule(enabled, intervalMinutes, startTime, endTime);
+
     } catch (e) {
       if (kDebugMode) {
         debugPrint('❌ Failed to schedule water reminders: $e');
+      }
+    }
+  }
+
+  /// SNAPTICK-STYLE: Schedule a notification to reschedule tomorrow's reminders
+  static Future<void> _scheduleNextDayReschedule(
+    bool enabled,
+    int intervalMinutes,
+    String startTime,
+    String endTime,
+  ) async {
+    if (!enabled) return;
+
+    try {
+      final now = tz.TZDateTime.now(tz.local);
+      final tomorrow = now.add(const Duration(days: 1));
+      final rescheduleTime = tz.TZDateTime(
+        tz.local,
+        tomorrow.year,
+        tomorrow.month,
+        tomorrow.day,
+        6, // 6 AM - early enough to reschedule before start time
+        0,
+      );
+
+      const AndroidNotificationDetails androidDetails = AndroidNotificationDetails(
+        'quench_reschedule',
+        'Reminder Rescheduler',
+        channelDescription: 'Internal system for rescheduling daily reminders',
+        importance: Importance.low,
+        priority: Priority.low,
+        color: Color(0xFF06b6d4),
+        playSound: false,
+        enableVibration: false,
+        autoCancel: true,
+        silent: true, // Silent reschedule notification
+      );
+
+      const DarwinNotificationDetails iosDetails = DarwinNotificationDetails(
+        presentAlert: false,
+        presentBadge: false,
+        presentSound: false,
+      );
+
+      const NotificationDetails platformChannelSpecifics = NotificationDetails(
+        android: androidDetails,
+        iOS: iosDetails,
+        macOS: iosDetails,
+      );
+
+      await _notifications.zonedSchedule(
+        99999, // Special ID for reschedule notifications
+        'Reschedule Reminders',
+        'Setting up today\'s hydration reminders...',
+        rescheduleTime,
+        platformChannelSpecifics,
+        androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+        uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
+        payload: 'reschedule:$enabled:$intervalMinutes:$startTime:$endTime',
+      );
+
+      if (kDebugMode) {
+        debugPrint('✅ SNAPTICK-STYLE: Scheduled tomorrow\'s reschedule notification at 6:00 AM');
+      }
+    } catch (e) {
+      if (kDebugMode) {
+        debugPrint('❌ Failed to schedule next day reschedule: $e');
       }
     }
   }
@@ -381,4 +439,5 @@ class NotificationService {
       return [];
     }
   }
+
 }

@@ -236,6 +236,7 @@ class AppProvider with ChangeNotifier {
 
   Future<void> _updateNotificationReminders() async {
     try {
+      // Use enhanced flutter_local_notifications with Snaptick's exactAllowWhileIdle approach
       await NotificationService.scheduleWaterReminders(
         enabled: _settings.reminderEnabled,
         intervalMinutes: _settings.reminderInterval,
@@ -244,12 +245,12 @@ class AppProvider with ChangeNotifier {
       );
 
       if (_settings.reminderEnabled) {
-        debugPrint('✅ Water reminders scheduled: every ${_settings.reminderInterval} min, ${_settings.reminderStartTime}-${_settings.reminderEndTime}');
+        debugPrint('🚀 SNAPTICK-STYLE Enhanced notifications scheduled: every ${_settings.reminderInterval} min, ${_settings.reminderStartTime}-${_settings.reminderEndTime}');
       } else {
-        debugPrint('🔕 Water reminders disabled');
+        debugPrint('🔕 All notification reminders disabled and canceled');
       }
     } catch (e) {
-      debugPrint('Error updating notification reminders: $e');
+      debugPrint('❌ Error updating notification reminders: $e');
     }
   }
 

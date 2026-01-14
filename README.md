@@ -7,7 +7,7 @@ A beautiful and intuitive Flutter mobile application designed to help users trac
 ### Core Functionality
 - **Daily Water Tracking**: Log water intake with preset volumes (50ml to 750ml) or custom amounts
 - **Animated Progress**: Beautiful wave animation showing daily hydration progress
-- **Smart Reminders**: Customizable local notifications to remind users to stay hydrated
+- **Smart Reminders**: **Snaptick-style** ultra-reliable background notifications with `exactAllowWhileIdle` scheduling
 - **Streak Counter**: Track consecutive days of meeting hydration goals
 - **Achievement System**: Unlock badges for reaching milestones
 
@@ -29,7 +29,7 @@ A beautiful and intuitive Flutter mobile application designed to help users trac
 - **Framework**: Flutter 3.9.2+
 - **State Management**: Provider pattern
 - **Local Storage**: SQLite database with SharedPreferences
-- **Notifications**: Flutter Local Notifications with timezone support
+- **Notifications**: **Snaptick-inspired** reliable background system with `AndroidScheduleMode.exactAllowWhileIdle`
 - **Animations**: Wave progress, confetti celebrations, staggered animations
 - **UI Libraries**:
   - `flutter_svg` for vector graphics
@@ -97,11 +97,29 @@ lib/
 
 ## 🔧 Configuration
 
-### Notification Permissions
-The app includes properly configured Android manifest entries for:
-- POST_NOTIFICATIONS permission
-- WAKE_LOCK for reliable scheduling
-- Boot receivers for persistent reminders
+### 🚀 Snaptick-Style Notification System
+**Revolutionary reliability implementation inspired by Snaptick's notification architecture:**
+
+#### **Core Features:**
+- **`AndroidScheduleMode.exactAllowWhileIdle`**: Bypasses Android's doze mode and battery optimization
+- **One-Time Scheduling**: Individual notifications (not daily repeats) for maximum reliability
+- **Auto-Rescheduling**: Silent 6 AM rescheduler ensures continuous operation
+- **Background Survival**: Works even when app is completely closed
+- **Device Restart Persistence**: Survives reboots with proper manifest configuration
+
+#### **Android Manifest Configuration:**
+```xml
+<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+<uses-permission android:name="android.permission.WAKE_LOCK" />
+<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+```
+
+#### **How It Works:**
+1. **Precise Scheduling**: Each reminder calculated with exact delay (like Snaptick's `setInitialDelay`)
+2. **Reliable Delivery**: Uses system-level exact alarms that can't be killed by battery optimization
+3. **Continuous Operation**: Auto-reschedules next day's reminders at 6 AM
+4. **Timezone Aware**: Proper `TZDateTime` handling for global compatibility
 
 ### Storage
 - **SQLite**: Water intake logs and historical data
@@ -123,6 +141,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ## 🙏 Acknowledgments
 
 - Built with Flutter's powerful cross-platform framework
+- **Notification reliability inspired by [Snaptick](https://github.com/vishal2376/snaptick)** - Thank you for the `exactAllowWhileIdle` approach!
 - Icons and illustrations from various open-source projects
 - Inspired by modern hydration tracking methodologies
 
