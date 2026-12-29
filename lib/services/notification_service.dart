@@ -1,36 +1,62 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:timezone/data/latest_all.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 
+import 'reminder_schedule.dart';
+
 class NotificationService {
   static final FlutterLocalNotificationsPlugin _notifications = FlutterLocalNotificationsPlugin();
   static bool _initialized = false;
+  static Future<void>? _initializing;
 
-  static Future<void> initialize() async {
-    if (_initialized) return;
+  /// Must match a drawable resource. The plugin resolves the default icon with
+  /// Resources.getIdentifier(name, "drawable", ...), so a mipmap launcher icon
+  /// (or a name with an "@mipmap/" prefix) makes initialize() fail and every
+  /// later notification call silently does nothing.
+  static const String _androidIcon = 'ic_stat_quench';
 
+  static const MethodChannel _timezoneChannel = MethodChannel('quench/timezone');
+
+  static const String _channelId = 'quench_reminders';
+  static const String _channelName = 'Water Reminders';
+  static const String _channelDescription = 'Notifications to remind you to drink water';
+
+  /// Notification ids for daily reminders are 1000 + index.
+  static const int _reminderIdBase = 1000;
+
+  static Future<void> initialize() {
+    if (_initialized) return Future.value();
+    // Share one in-flight initialization: main() and AppProvider both call this.
+    return _initializing ??= _doInitialize().whenComplete(() {
+      _initializing = null;
+    });
+  }
+
+  static Future<void> _doInitialize() async {
     try {
-      // Initialize timezone
-      tz.initializeTimeZones();
+      await _configureLocalTimeZone();
 
       const AndroidInitializationSettings initializationSettingsAndroid =
-          AndroidInitializationSettings('launcher_icon');
+          AndroidInitializationSettings(_androidIcon);
 
-      const DarwinInitializationSettings initializationSettingsIOS =
+      // Permissions are requested explicitly via requestPermissions(), so the
+      // prompt appears once the UI is up rather than during startup.
+      const DarwinInitializationSettings initializationSettingsDarwin =
           DarwinInitializationSettings(
-        requestSoundPermission: true,
-        requestBadgePermission: true,
-        requestAlertPermission: true,
+        requestSoundPermission: false,
+        requestBadgePermission: false,
+        requestAlertPermission: false,
       );
 
       const InitializationSettings initializationSettings =
           InitializationSettings(
         android: initializationSettingsAndroid,
-        iOS: initializationSettingsIOS,
-        macOS: initializationSettingsIOS,
+        iOS: initializationSettingsDarwin,
+        macOS: initializationSettingsDarwin,
       );
 
       final initialized = await _notifications.initialize(
@@ -38,15 +64,28 @@ class NotificationService {
         onDidReceiveNotificationResponse: _onNotificationTapped,
       );
 
-      if (initialized == true) {
-        _initialized = true;
-        if (kDebugMode) {
-          debugPrint('✅ Enhanced notification service (Snaptick-style) initialized successfully');
-        }
-      } else {
+      // Android reports true/false; treat only an explicit false as failure.
+      if (initialized == false) {
         if (kDebugMode) {
           debugPrint('⚠️ Notification service initialization returned false');
         }
+        return;
+      }
+      _initialized = true;
+
+      if (!kIsWeb && Platform.isAndroid) {
+        await _notifications
+            .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+            ?.createNotificationChannel(const AndroidNotificationChannel(
+              _channelId,
+              _channelName,
+              description: _channelDescription,
+              importance: Importance.high,
+            ));
+      }
+
+      if (kDebugMode) {
+        debugPrint('✅ Notification service initialized (local zone: ${tz.local.name})');
       }
     } catch (e) {
       if (kDebugMode) {
@@ -56,56 +95,58 @@ class NotificationService {
     }
   }
 
+  /// Makes tz.local the device's time zone. Without this the timezone package
+  /// defaults tz.local to UTC, so reminders fire at the wrong wall-clock time
+  /// anywhere outside UTC.
+  static Future<void> _configureLocalTimeZone() async {
+    tz.initializeTimeZones();
+    String? zoneId;
+    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS || Platform.isMacOS)) {
+      try {
+        zoneId = await _timezoneChannel.invokeMethod<String>('getLocalTimezone');
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('⚠️ Could not read device time zone: $e');
+        }
+      }
+    }
+    if (zoneId != null) {
+      try {
+        tz.setLocalLocation(tz.getLocation(zoneId));
+        return;
+      } catch (_) {
+        // Unknown id: fall through to the offset-based fallback.
+      }
+    }
+    tz.setLocalLocation(_fixedOffsetLocation(DateTime.now().timeZoneOffset));
+  }
+
+  static tz.Location _fixedOffsetLocation(Duration offset) {
+    for (final location in tz.timeZoneDatabase.locations.values) {
+      if (location.zones.length == 1 &&
+          !location.zones.first.isDst &&
+          location.zones.first.offset == offset.inMilliseconds) {
+        return location;
+      }
+    }
+    return tz.UTC;
+  }
+
   static void _onNotificationTapped(NotificationResponse notificationResponse) {
     if (kDebugMode) {
       debugPrint('Notification tapped: ${notificationResponse.payload}');
     }
-
-    // Handle reschedule notifications
-    final payload = notificationResponse.payload;
-    if (payload != null && payload.startsWith('reschedule:')) {
-      _handleReschedulePayload(payload);
-    }
   }
 
-  /// SNAPTICK-STYLE: Handle reschedule notification payload
-  static void _handleReschedulePayload(String payload) async {
-    try {
-      // Parse payload: 'reschedule:true:60:09:00:22:00'
-      final parts = payload.split(':');
-      if (parts.length == 6) {
-        final enabled = parts[1] == 'true';
-        final intervalMinutes = int.parse(parts[2]);
-        final startTime = '${parts[3]}:${parts[4]}';
-        final endTime = '${parts[5]}:${parts[6]}';
-
-        if (enabled) {
-          // Reschedule today's reminders
-          await scheduleWaterReminders(
-            enabled: enabled,
-            intervalMinutes: intervalMinutes,
-            startTime: startTime,
-            endTime: endTime,
-          );
-
-          if (kDebugMode) {
-            debugPrint('🔄 SNAPTICK-STYLE: Auto-rescheduled today\'s reminders');
-          }
-        }
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('❌ Failed to handle reschedule payload: $e');
-      }
-    }
-  }
-
-  static Future<bool> requestPermissions() async {
+  static Future<bool> _ensureInitialized() async {
     if (!_initialized) {
       await initialize();
     }
+    return _initialized;
+  }
 
-    if (!_initialized) {
+  static Future<bool> requestPermissions() async {
+    if (!await _ensureInitialized()) {
       if (kDebugMode) {
         debugPrint('⚠️ Cannot request permissions - notification service not initialized');
       }
@@ -113,24 +154,26 @@ class NotificationService {
     }
 
     try {
+      if (kIsWeb) return true;
       if (Platform.isAndroid) {
-        final AndroidFlutterLocalNotificationsPlugin? androidImplementation =
+        final androidImplementation =
             _notifications.resolvePlatformSpecificImplementation<
                 AndroidFlutterLocalNotificationsPlugin>();
+        if (androidImplementation == null) return false;
 
-        if (androidImplementation != null) {
-          final bool? granted = await androidImplementation.requestNotificationsPermission();
-          return granted ?? false;
-        }
-      } else if (Platform.isIOS || Platform.isMacOS) {
-        final bool? result = await _notifications
-            .resolvePlatformSpecificImplementation<
-                IOSFlutterLocalNotificationsPlugin>()
-            ?.requestPermissions(
-              alert: true,
-              badge: true,
-              sound: true,
-            );
+        final granted = await androidImplementation.requestNotificationsPermission();
+        // Exact alarms are optional: scheduling falls back to inexact alarms
+        // when they are not allowed, so don't send the user to system settings.
+        return granted ?? await areNotificationsEnabled();
+      } else if (Platform.isIOS) {
+        final result = await _notifications
+            .resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>()
+            ?.requestPermissions(alert: true, badge: true, sound: true);
+        return result ?? false;
+      } else if (Platform.isMacOS) {
+        final result = await _notifications
+            .resolvePlatformSpecificImplementation<MacOSFlutterLocalNotificationsPlugin>()
+            ?.requestPermissions(alert: true, badge: true, sound: true);
         return result ?? false;
       }
     } catch (e) {
@@ -143,16 +186,51 @@ class NotificationService {
     return true;
   }
 
+  /// Whether the OS currently allows this app to post notifications.
+  static Future<bool> areNotificationsEnabled() async {
+    if (!await _ensureInitialized()) return false;
+    try {
+      if (!kIsWeb && Platform.isAndroid) {
+        final enabled = await _notifications
+            .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+            ?.areNotificationsEnabled();
+        return enabled ?? true;
+      }
+    } catch (_) {}
+    return true;
+  }
+
+  static const NotificationDetails _reminderDetails = NotificationDetails(
+    android: AndroidNotificationDetails(
+      _channelId,
+      _channelName,
+      channelDescription: _channelDescription,
+      importance: Importance.high,
+      priority: Priority.high,
+      icon: _androidIcon,
+      color: Color(0xFF06b6d4),
+      playSound: true,
+      enableVibration: true,
+      autoCancel: true,
+    ),
+    iOS: DarwinNotificationDetails(
+      presentAlert: true,
+      presentBadge: true,
+      presentSound: true,
+    ),
+    macOS: DarwinNotificationDetails(
+      presentAlert: true,
+      presentBadge: true,
+      presentSound: true,
+    ),
+  );
+
   static Future<void> showInstantNotification({
     required String title,
     required String body,
     String? payload,
   }) async {
-    if (!_initialized) {
-      await initialize();
-    }
-
-    if (!_initialized) {
+    if (!await _ensureInitialized()) {
       if (kDebugMode) {
         debugPrint('⚠️ Cannot show notification - service not initialized');
       }
@@ -160,36 +238,7 @@ class NotificationService {
     }
 
     try {
-      const AndroidNotificationDetails androidPlatformChannelSpecifics =
-          AndroidNotificationDetails(
-        'quench_reminders',
-        'Water Reminders',
-        channelDescription: 'Notifications to remind you to drink water',
-        importance: Importance.high,
-        priority: Priority.high,
-        color: Color(0xFF06b6d4),
-      );
-
-      const DarwinNotificationDetails iosPlatformChannelSpecifics =
-          DarwinNotificationDetails(
-        presentAlert: true,
-        presentBadge: true,
-        presentSound: true,
-      );
-
-      const NotificationDetails platformChannelSpecifics = NotificationDetails(
-        android: androidPlatformChannelSpecifics,
-        iOS: iosPlatformChannelSpecifics,
-        macOS: iosPlatformChannelSpecifics,
-      );
-
-      await _notifications.show(
-        0,
-        title,
-        body,
-        platformChannelSpecifics,
-        payload: payload,
-      );
+      await _notifications.show(0, title, body, _reminderDetails, payload: payload);
     } catch (e) {
       if (kDebugMode) {
         debugPrint('❌ Failed to show notification: $e');
@@ -197,21 +246,65 @@ class NotificationService {
     }
   }
 
+  static Future<AndroidScheduleMode> _androidScheduleMode() async {
+    if (kIsWeb || !Platform.isAndroid) return AndroidScheduleMode.exactAllowWhileIdle;
+    try {
+      final canExact = await _notifications
+          .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+          ?.canScheduleExactNotifications();
+      if (canExact == false) {
+        return AndroidScheduleMode.inexactAllowWhileIdle;
+      }
+    } catch (_) {}
+    return AndroidScheduleMode.exactAllowWhileIdle;
+  }
 
-  static Future<void> scheduleWaterReminders({
+  static Future<void> _scheduleDaily({
+    required int id,
+    required String title,
+    required String body,
+    required tz.TZDateTime when,
+    required AndroidScheduleMode mode,
+  }) async {
+    Future<void> schedule(AndroidScheduleMode m) => _notifications.zonedSchedule(
+          id,
+          title,
+          body,
+          when,
+          _reminderDetails,
+          androidScheduleMode: m,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+          // Repeat every day at this wall-clock time.
+          matchDateTimeComponents: DateTimeComponents.time,
+          payload: 'water_reminder_$id',
+        );
+
+    try {
+      await schedule(mode);
+    } on PlatformException catch (e) {
+      if (mode != AndroidScheduleMode.inexactAllowWhileIdle &&
+          e.code == 'exact_alarms_not_permitted') {
+        await schedule(AndroidScheduleMode.inexactAllowWhileIdle);
+      } else {
+        rethrow;
+      }
+    }
+  }
+
+  /// Schedules a daily repeating reminder for every slot between [startTime]
+  /// and [endTime]. Returns the number of reminders scheduled.
+  static Future<int> scheduleWaterReminders({
     required bool enabled,
     required int intervalMinutes,
     required String startTime,
     required String endTime,
   }) async {
-    if (!_initialized) {
-      await initialize();
-    }
-    if (!_initialized) {
+    if (!await _ensureInitialized()) {
       if (kDebugMode) {
         debugPrint('⚠️ Cannot schedule reminders - service not initialized');
       }
-      return;
+      return 0;
     }
 
     // Always cancel previous reminders to avoid duplicates
@@ -221,186 +314,59 @@ class NotificationService {
       if (kDebugMode) {
         debugPrint('🔕 Water reminders have been disabled and all notifications canceled.');
       }
-      return;
+      return 0;
     }
 
-    try {
-      const List<String> messages = [
-        "Time to hydrate! 💧",
-        "Don't forget to drink water! 🌊",
-        "Stay hydrated, stay healthy! 💙",
-        "Your body needs water! 💧",
-        "Hydration reminder! 🌟",
-        "Time for a water break! 💧",
-      ];
+    const List<String> messages = [
+      "Time to hydrate! 💧",
+      "Don't forget to drink water! 🌊",
+      "Stay hydrated, stay healthy! 💙",
+      "Your body needs water! 💧",
+      "Hydration reminder! 🌟",
+      "Time for a water break! 💧",
+    ];
 
-      const List<String> bodies = [
-        "Keep your hydration on track with Quench",
-        "Your daily water goal is waiting for you",
-        "Stay refreshed and energized",
-        "Your health depends on proper hydration",
-        "Take a moment to drink some water",
-        "Every sip counts towards your goal",
-      ];
+    const List<String> bodies = [
+      "Keep your hydration on track with Quench",
+      "Your daily water goal is waiting for you",
+      "Stay refreshed and energized",
+      "Your health depends on proper hydration",
+      "Take a moment to drink some water",
+      "Every sip counts towards your goal",
+    ];
 
-      const AndroidNotificationDetails androidDetails = AndroidNotificationDetails(
-        'quench_reminders',
-        'Water Reminders',
-        channelDescription: 'Notifications to remind you to drink water',
-        importance: Importance.high,
-        priority: Priority.high,
-        color: Color(0xFF06b6d4),
-        playSound: true,
-        enableVibration: true,
-        autoCancel: true,
-      );
+    final times = computeReminderTimes(
+      startTime: startTime,
+      endTime: endTime,
+      intervalMinutes: intervalMinutes,
+    );
 
-      const DarwinNotificationDetails iosDetails = DarwinNotificationDetails(
-        presentAlert: true,
-        presentBadge: true,
-        presentSound: true,
-      );
+    final mode = await _androidScheduleMode();
+    var scheduled = 0;
 
-      const NotificationDetails platformChannelSpecifics = NotificationDetails(
-        android: androidDetails,
-        iOS: iosDetails,
-        macOS: iosDetails,
-      );
-
-      final startHour = int.parse(startTime.split(':')[0]);
-      final startMinute = int.parse(startTime.split(':')[1]);
-      final endHour = int.parse(endTime.split(':')[0]);
-      final endMinute = int.parse(endTime.split(':')[1]);
-
-      var currentTime = TimeOfDay(hour: startHour, minute: startMinute);
-      final endTimeOfDay = TimeOfDay(hour: endHour, minute: endMinute);
-
-      int notificationId = 1000;
-
-      while (
-          currentTime.hour < endTimeOfDay.hour ||
-          (currentTime.hour == endTimeOfDay.hour &&
-              currentTime.minute <= endTimeOfDay.minute)) {
-
-        final now = tz.TZDateTime.now(tz.local);
-        var scheduledDate = tz.TZDateTime(
-          tz.local,
-          now.year,
-          now.month,
-          now.day,
-          currentTime.hour,
-          currentTime.minute,
+    for (var i = 0; i < times.length; i++) {
+      final id = _reminderIdBase + i;
+      final c = nextOccurrenceComponents(tz.TZDateTime.now(tz.local), times[i]);
+      final when = tz.TZDateTime(tz.local, c.year, c.month, c.day, c.hour, c.minute);
+      try {
+        await _scheduleDaily(
+          id: id,
+          title: messages[id % messages.length],
+          body: bodies[id % bodies.length],
+          when: when,
+          mode: mode,
         );
-
-        // If the scheduled time has already passed today, schedule it for tomorrow
-        if (scheduledDate.isBefore(now)) {
-          scheduledDate = scheduledDate.add(const Duration(days: 1));
-        }
-
-        final title = messages[notificationId % messages.length];
-        final body = bodies[notificationId % bodies.length];
-
-        // SNAPTICK-STYLE: Use exactAllowWhileIdle with ONE-TIME scheduling (not daily repeat)
-        await _notifications.zonedSchedule(
-          notificationId,
-          title,
-          body,
-          scheduledDate,
-          platformChannelSpecifics,
-          androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle, // Critical reliability fix
-          uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
-          // REMOVED: matchDateTimeComponents - this causes daily repeating which isn't what Snaptick does
-          payload: 'water_reminder_$notificationId',
-        );
-
+        scheduled++;
         if (kDebugMode) {
-          debugPrint('✅ SNAPTICK-STYLE: Scheduled ONE-TIME reminder #$notificationId at ${currentTime.hour}:${currentTime.minute}');
+          debugPrint('✅ Scheduled daily reminder #$id at ${times[i]} (next: $when, mode: ${mode.name})');
         }
-
-        // Increment time for the next notification
-        final newMinute = currentTime.minute + intervalMinutes;
-        currentTime = TimeOfDay(
-          hour: currentTime.hour + (newMinute ~/ 60),
-          minute: newMinute % 60,
-        );
-        notificationId++;
-      }
-
-      // SNAPTICK-STYLE: Schedule a "reschedule" notification for tomorrow to continue the cycle
-      await _scheduleNextDayReschedule(enabled, intervalMinutes, startTime, endTime);
-
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('❌ Failed to schedule water reminders: $e');
+      } catch (e) {
+        if (kDebugMode) {
+          debugPrint('❌ Failed to schedule reminder #$id: $e');
+        }
       }
     }
-  }
-
-  /// SNAPTICK-STYLE: Schedule a notification to reschedule tomorrow's reminders
-  static Future<void> _scheduleNextDayReschedule(
-    bool enabled,
-    int intervalMinutes,
-    String startTime,
-    String endTime,
-  ) async {
-    if (!enabled) return;
-
-    try {
-      final now = tz.TZDateTime.now(tz.local);
-      final tomorrow = now.add(const Duration(days: 1));
-      final rescheduleTime = tz.TZDateTime(
-        tz.local,
-        tomorrow.year,
-        tomorrow.month,
-        tomorrow.day,
-        6, // 6 AM - early enough to reschedule before start time
-        0,
-      );
-
-      const AndroidNotificationDetails androidDetails = AndroidNotificationDetails(
-        'quench_reschedule',
-        'Reminder Rescheduler',
-        channelDescription: 'Internal system for rescheduling daily reminders',
-        importance: Importance.low,
-        priority: Priority.low,
-        color: Color(0xFF06b6d4),
-        playSound: false,
-        enableVibration: false,
-        autoCancel: true,
-        silent: true, // Silent reschedule notification
-      );
-
-      const DarwinNotificationDetails iosDetails = DarwinNotificationDetails(
-        presentAlert: false,
-        presentBadge: false,
-        presentSound: false,
-      );
-
-      const NotificationDetails platformChannelSpecifics = NotificationDetails(
-        android: androidDetails,
-        iOS: iosDetails,
-        macOS: iosDetails,
-      );
-
-      await _notifications.zonedSchedule(
-        99999, // Special ID for reschedule notifications
-        'Reschedule Reminders',
-        'Setting up today\'s hydration reminders...',
-        rescheduleTime,
-        platformChannelSpecifics,
-        androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
-        uiLocalNotificationDateInterpretation: UILocalNotificationDateInterpretation.absoluteTime,
-        payload: 'reschedule:$enabled:$intervalMinutes:$startTime:$endTime',
-      );
-
-      if (kDebugMode) {
-        debugPrint('✅ SNAPTICK-STYLE: Scheduled tomorrow\'s reschedule notification at 6:00 AM');
-      }
-    } catch (e) {
-      if (kDebugMode) {
-        debugPrint('❌ Failed to schedule next day reschedule: $e');
-      }
-    }
+    return scheduled;
   }
 
   static Future<void> cancelAllNotifications() async {
@@ -439,5 +405,4 @@ class NotificationService {
       return [];
     }
   }
-
 }
